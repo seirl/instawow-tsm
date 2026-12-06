@@ -18,7 +18,7 @@ from pathlib import Path
 from loguru import logger
 
 import instawow.config
-import instawow.config_ctx
+import instawow.ctx.config
 import instawow.plugins
 from instawow.definitions import Defn, ChangelogFormat, SourceMetadata
 from instawow.results import PkgNonexistent
@@ -166,7 +166,7 @@ REGION_PRICING_SOURCES = [
 
 async def update_tsm_appdata(session):
     path = (
-        Path(instawow.config_ctx.config().addon_dir)
+        Path(instawow.ctx.config.config().addon_dir)
         / 'TradeSkillMaster_AppHelper'
         / 'AppData.lua'
     )
@@ -262,6 +262,7 @@ async def update_config_creds():
             print(FAILURE_SYMBOL, str(e))
             sys.exit(1)
 
+    tsm_config_path.parent.mkdir(parents=True, exist_ok=True)
     tsm_config_path.write_text(json.dumps(
         {'tsm_email': email, 'tsm_password': password}
     ))
@@ -346,8 +347,6 @@ class TSMResolver(BaseResolver):
         changelog_format=ChangelogFormat.Raw,
         addon_toc_key=None,
     )
-    requires_access_token = None
-    BASE_URL = 'https://www.tradeskillmaster.com/download/{addon}.zip'
 
     @functools.cached_property
     def tsm_config(self):
@@ -404,11 +403,11 @@ def run(delay):
     asyncio.run(update_tsm_appdata_loop(delay=delay))
 
 
-@instawow.plugins.hookimpl
+@instawow.plugins.hook
 def instawow_add_commands():
     return (tsm,)
 
 
-@instawow.plugins.hookimpl
+@instawow.plugins.hook
 def instawow_add_resolvers():
     return (TSMResolver,)
