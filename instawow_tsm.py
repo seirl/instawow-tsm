@@ -33,9 +33,11 @@ import instawow.plugins
 from instawow.definitions import ChangelogFormat, Defn, SourceMetadata
 from instawow.resolvers import BaseResolver, PkgCandidate
 from instawow.results import PkgNonexistent
+from instawow.wow_installations import Flavour
 
 
 APP_VERSION = "1.0.16"
+APP_INFO_HEARTBEAT = 900
 CLIENT_SIGNATURE_KEY = bytes.fromhex(
     codecs.encode(
         "qq2n30565q09spoprqs97pn42qo0srrq145r060q32306p5294ons23q9nr01s3n",
@@ -50,6 +52,7 @@ AUTH_CLIENT_ID = "desktop-app"
 AUTH_REDIRECT_URI = "http://localhost/auth/callback"
 SOCKET_URL = "https://app-backend-sockets.tradeskillmaster.com"
 REALM_API_URL = "https://realm-api.tradeskillmaster.com"
+USER_REALMS_URL = "https://desktop-backend.tradeskillmaster.com/user-realms"
 
 REGION_KEY_PREFIX = {
     "Retail": "",
@@ -59,6 +62,17 @@ REGION_KEY_PREFIX = {
     "Season of Discovery": "SoD-",
     "Classic Era - Fresh": "Fresh-",
     "Forever": "Forever-",
+}
+
+FLAVOUR_TO_TSM_GAME_TYPES: dict[Flavour, frozenset[str]] = {
+    Flavour.Mainline: frozenset({"retail"}),
+    Flavour.VanillaClassic: frozenset({"classic", "anniversary"}),
+    Flavour.ForeverClassic: frozenset({"forever"}),
+    Flavour.TbcClassic: frozenset({"classic-progression", "anniversary"}),
+    Flavour.WrathClassic: frozenset({"classic-progression"}),
+    Flavour.TitanClassic: frozenset({"classic-progression"}),
+    Flavour.CataClassic: frozenset({"classic-progression"}),
+    Flavour.MistsClassic: frozenset({"classic-progression"}),
 }
 
 APPDATA_LINE_RE = re.compile(
@@ -82,6 +96,7 @@ class PricingUpdate:
     label: str
     last_modified: int
     url: str
+    game_type: str | None = None
 
 
 def _atomic_write(path: Path, content: str):
@@ -148,6 +163,7 @@ def _parse_pricing_event(
             f"realm:{key}-{reg}",
             int(payload["lastModified"]),
             payload["url"],
+            region.get("gameType") if region else None,
         )
     if event == "region_auctiondb":
         region = regions.get(payload["regionId"])
@@ -160,8 +176,28 @@ def _parse_pricing_event(
             f"region:{key}",
             int(payload["lastModified"]),
             payload["url"],
+            region.get("gameType"),
         )
     return None
+
+
+def _compute_active_keys(
+    user_realms: list[dict], realms: dict, regions: dict
+) -> set[tuple[str, str | None]]:
+    keys: set[tuple[str, str | None]] = set()
+    for ur in user_realms:
+        realm = realms.get(ur["realmId"])
+        if not realm:
+            continue
+        region = regions.get(realm["regionId"])
+        game_type = region.get("gameType") if region else None
+        realm_key = _format_realm_key(
+            realm["localizedName"], ur["auctionHouseType"]
+        )
+        keys.add((realm_key, game_type))
+        if region:
+            keys.add((_format_region_key(region), game_type))
+    return keys
 
 
 class AppDataFile:
@@ -200,6 +236,16 @@ class AppDataFile:
 
     def set(self, data_type: str, key: str, data: str, ts: int):
         self.entries[(data_type, key)] = (data, ts)
+
+    def prune(self, keep_keys: set[str]) -> list[tuple[str, str]]:
+        removed = [
+            entry
+            for entry in self.entries
+            if entry[1] != "Global" and entry[1] not in keep_keys
+        ]
+        for entry in removed:
+            del self.entries[entry]
+        return removed
 
     def set_app_info(self, app_info: dict, ts: int):
         msg = (app_info or {}).get("message") or {"id": 0, "msg": ""}
@@ -343,16 +389,25 @@ class TsmClient:
 
     async def _fetch_metadata(self):
         headers = {"Authorization": f"Bearer {self.access_token}"}
-        async with self._http.get(
-            f"{REALM_API_URL}/v2/realms", headers=headers
-        ) as r_resp, self._http.get(
-            f"{REALM_API_URL}/v2/regions", headers=headers
-        ) as reg_resp:
+        async with (
+            self._http.get(
+                f"{REALM_API_URL}/v2/realms", headers=headers
+            ) as r_resp,
+            self._http.get(
+                f"{REALM_API_URL}/v2/regions", headers=headers
+            ) as reg_resp,
+            self._http.get(
+                USER_REALMS_URL,
+                params={"userIds": self.user_id},
+                headers=headers,
+            ) as ur_resp,
+        ):
             realms = {r["realmId"]: r for r in (await r_resp.json())["items"]}
             regions = {
                 r["regionId"]: r for r in (await reg_resp.json())["items"]
             }
-        return realms, regions
+            user_realms = (await ur_resp.json())["items"]
+        return realms, regions, user_realms
 
     @asynccontextmanager
     async def _open_socket(self, events: tuple[str, ...]):
@@ -391,7 +446,10 @@ class TsmClient:
             events.append((event, payload))
 
     async def _iter_session(self, debounce: float, heartbeat: float | None):
-        realms, regions = await self._fetch_metadata()
+        realms, regions, user_realms = await self._fetch_metadata()
+        active_keys: set[tuple[str, str | None]] | None = _compute_active_keys(
+            user_realms, realms, regions
+        )
         app_info = {"message": {"id": 0, "msg": ""}, "news": []}
         timeout = heartbeat if heartbeat is not None else 15.0
         pricing_events = (
@@ -415,7 +473,8 @@ class TsmClient:
                         )
                         if u:
                             updates[(u.data_type, u.key)] = u
-                yield list(updates.values()), app_info
+                yield list(updates.values()), app_info, active_keys
+                active_keys = None
 
     async def iter_batches(
         self, *, debounce=2.0, heartbeat=None, reconnect=False
@@ -478,11 +537,28 @@ async def apply_updates(
     addon_dir: Path,
     updates: list[PricingUpdate],
     app_info: dict,
-) -> set[tuple[str, str]]:
+    active_keys: set[tuple[str, str | None]] | None = None,
+    game_types: frozenset[str] | None = None,
+) -> tuple[list[PricingUpdate], set[tuple[str, str]]]:
     appdata = AppDataFile.load(addon_dir)
-    stale = [
+    if active_keys is not None:
+        keep = {
+            k
+            for k, gt in active_keys
+            if game_types is None or gt in game_types
+        }
+        pruned = appdata.prune(keep)
+        if pruned:
+            pruned_keys = sorted({k for _, k in pruned})
+            logger.info("Pruned removed realms/regions: {}", pruned_keys)
+    filtered = [
         u
         for u in updates
+        if game_types is None or u.game_type in game_types
+    ]
+    stale = [
+        u
+        for u in filtered
         if appdata.is_stale(u.data_type, u.key, u.last_modified)
     ]
     if stale:
@@ -493,7 +569,7 @@ async def apply_updates(
             appdata.set(u.data_type, u.key, body, u.last_modified)
     appdata.set_app_info(app_info, int(time.time()))
     appdata.save()
-    return {(u.data_type, u.key) for u in stale}
+    return filtered, {(u.data_type, u.key) for u in stale}
 
 
 def format_updates(
@@ -554,36 +630,52 @@ async def update_config_creds():
     path.write_text(json.dumps({"tsm_email": email, "tsm_password": password}))
 
 
+def _get_profile_target() -> tuple[Path, frozenset[str] | None]:
+    profile = instawow.ctx.config.config()
+    game_types = FLAVOUR_TO_TSM_GAME_TYPES.get(profile.product["flavour"])
+    return Path(profile.addon_dir), game_types
+
+
 async def update_tsm_appdata_once():
     config = get_tsm_config()
-    addon_dir = Path(instawow.ctx.config.config().addon_dir)
+    addon_dir, game_types = _get_profile_target()
     async with TsmClient(
         config["tsm_email"], config["tsm_password"]
     ) as client:
         async with aclosing(client.iter_batches()) as stream:
-            async for updates, app_info in stream:
-                updated = await apply_updates(
-                    client, addon_dir, updates, app_info
+            async for updates, app_info, active_keys in stream:
+                filtered, updated = await apply_updates(
+                    client,
+                    addon_dir,
+                    updates,
+                    app_info,
+                    active_keys,
+                    game_types,
                 )
-                print(format_updates(updates, updated))
+                print(format_updates(filtered, updated))
                 break
 
 
-async def update_tsm_appdata_loop(heartbeat=900):
+async def update_tsm_appdata_loop():
     config = get_tsm_config()
-    addon_dir = Path(instawow.ctx.config.config().addon_dir)
+    addon_dir, game_types = _get_profile_target()
     async with TsmClient(
         config["tsm_email"], config["tsm_password"]
     ) as client:
         async with aclosing(
-            client.iter_batches(heartbeat=heartbeat, reconnect=True)
+            client.iter_batches(heartbeat=APP_INFO_HEARTBEAT, reconnect=True)
         ) as stream:
-            async for updates, app_info in stream:
-                updated = await apply_updates(
-                    client, addon_dir, updates, app_info
+            async for updates, app_info, active_keys in stream:
+                filtered, updated = await apply_updates(
+                    client,
+                    addon_dir,
+                    updates,
+                    app_info,
+                    active_keys,
+                    game_types,
                 )
-                if updates:
-                    summary = format_updates(updates, updated)
+                if filtered:
+                    summary = format_updates(filtered, updated)
                     logger.info("Synced:\n{}", textwrap.indent(summary, "  "))
                 else:
                     logger.debug("Refreshed APP_INFO heartbeat.")
@@ -638,15 +730,8 @@ def update():
 
 
 @tsm.command()
-@click.option(
-    "-d",
-    "--delay",
-    default=900,
-    type=int,
-    help="APP_INFO heartbeat interval (seconds)",
-)
-def run(delay):
-    asyncio.run(update_tsm_appdata_loop(heartbeat=delay))
+def run():
+    asyncio.run(update_tsm_appdata_loop())
 
 
 @instawow.plugins.hook
