@@ -2,7 +2,6 @@ import asyncio
 import base64
 import codecs
 import datetime
-import functools
 import hashlib
 import hmac
 import html
@@ -14,7 +13,7 @@ import textwrap
 import time
 import urllib.parse
 from collections import defaultdict
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timezone
 from getpass import getpass
@@ -150,11 +149,8 @@ class AppDataFile:
         self.preserved_lines: list[str] = []
 
     @classmethod
-    def load(cls):
-        apphelper_dir = (
-            Path(instawow.ctx.config.config().addon_dir)
-            / "TradeSkillMaster_AppHelper"
-        )
+    def load(cls, addon_dir: Path):
+        apphelper_dir = addon_dir / "TradeSkillMaster_AppHelper"
         path = apphelper_dir / "AppData.lua"
         if not path.exists():
             if not (apphelper_dir / "TradeSkillMaster_AppHelper.lua").exists():
@@ -213,7 +209,9 @@ class AppDataFile:
 
 
 class TsmClient:
-    def __init__(self):
+    def __init__(self, email: str, password: str):
+        self.email = email
+        self.password = password
         self.access_token = ""
         self.refresh_token = ""
         self.user_id = ""
@@ -247,7 +245,7 @@ class TsmClient:
         sig = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
         return f"{prefix}:{sig}"
 
-    async def login(self, email: str, password: str):
+    async def login(self):
         verifier = secrets.token_urlsafe(32)
         challenge = (
             base64.urlsafe_b64encode(
@@ -273,7 +271,11 @@ class TsmClient:
 
         async with self._http.post(
             html.unescape(match.group(1)),
-            data={"username": email, "password": password, "credentialId": ""},
+            data={
+                "username": self.email,
+                "password": self.password,
+                "credentialId": "",
+            },
             allow_redirects=False,
             raise_for_status=False,
         ) as resp:
@@ -296,7 +298,7 @@ class TsmClient:
         ) as resp:
             self._set_tokens(await resp.json())
 
-    async def authenticate(self, email: str, password: str):
+    async def authenticate(self):
         if self.refresh_token:
             try:
                 async with self._http.post(
@@ -311,7 +313,7 @@ class TsmClient:
                 return
             except Exception:
                 pass
-        await self.login(email, password)
+        await self.login()
 
     async def download_text(self, url: str) -> str:
         async with self._http.get(url) as resp:
@@ -330,12 +332,28 @@ class TsmClient:
             }
         return realms, regions
 
+    @asynccontextmanager
+    async def _open_socket(self, events: tuple[str, ...]):
+        queue: asyncio.Queue = asyncio.Queue()
+        sio = socketio.AsyncClient(reconnection=False)
+        for ev in events:
+            sio.on(ev, lambda p, *_, e=ev: queue.put_nowait((e, p)))
+        sio.on("disconnect", lambda: queue.put_nowait(("disconnect", None)))
+
+        await sio.connect(
+            SOCKET_URL,
+            socketio_path="/socket.io",
+            transports=["websocket"],
+            headers={"Authorization": self.access_token},
+            auth={"c": self._sign_handshake()},
+        )
+        try:
+            yield queue
+        finally:
+            await sio.disconnect()
+
     async def _collect_batch(
-        self,
-        queue: asyncio.Queue,
-        timeout: float,
-        debounce: float,
-        stop_on_addons: bool,
+        self, queue: asyncio.Queue, timeout: float, debounce: float
     ) -> list[tuple[str, dict | None]]:
         events = []
         while True:
@@ -349,90 +367,97 @@ class TsmClient:
             if event == "disconnect":
                 raise APIError("Disconnected by TSM socket server")
             events.append((event, payload))
-            if (
-                stop_on_addons
-                and event == "addon"
-                and payload
-                and payload.get("isComplete", True)
-            ):
-                return events
 
-    async def iter_batches(
-        self, *, debounce=2.0, heartbeat=None, stop_on_addons=False
-    ):
-        if stop_on_addons:
-            realms, regions = {}, {}
-        else:
-            realms, regions = await self._fetch_metadata()
-        queue: asyncio.Queue = asyncio.Queue()
-        sio = socketio.AsyncClient(reconnection=False)
-
-        for ev in (
+    async def _iter_session(self, debounce: float, heartbeat: float | None):
+        realms, regions = await self._fetch_metadata()
+        app_info = {"message": {"id": 0, "msg": ""}, "news": []}
+        timeout = heartbeat if heartbeat is not None else 15.0
+        pricing_events = (
             "realm_auctiondb",
             "realm_shopping",
             "region_auctiondb",
-            "addon",
             "app_info",
-        ):
-            sio.on(ev, lambda p, *_, e=ev: queue.put_nowait((e, p)))
-        sio.on("disconnect", lambda: queue.put_nowait(("disconnect", None)))
-
-        await sio.connect(
-            SOCKET_URL,
-            socketio_path="/socket.io",
-            transports=["websocket"],
-            headers={"Authorization": self.access_token},
-            auth={"c": self._sign_handshake()},
         )
-
-        app_info = {"message": {"id": 0, "msg": ""}, "news": []}
-        addons: list[dict] = []
-        timeout = heartbeat if heartbeat is not None else 15.0
-        try:
+        async with self._open_socket(pricing_events) as queue:
             while True:
-                batch = await self._collect_batch(
-                    queue, timeout, debounce, stop_on_addons
-                )
+                batch = await self._collect_batch(queue, timeout, debounce)
                 updates: dict[tuple[str, str], PricingUpdate] = {}
                 for event, payload in batch:
                     if not payload:
                         continue
                     if event == "app_info":
                         app_info = payload
-                    elif event == "addon":
-                        data = payload.get("data", [])
-                        addons = (
-                            list(data)
-                            if payload.get("isComplete", True)
-                            else addons + data
-                        )
                     else:
                         u = _parse_pricing_event(
                             event, payload, realms, regions
                         )
                         if u:
                             updates[(u.data_type, u.key)] = u
+                yield list(updates.values()), app_info
 
-                yield list(updates.values()), app_info, addons
-                if stop_on_addons:
-                    return
-        finally:
-            await sio.disconnect()
+    async def iter_batches(
+        self, *, debounce=2.0, heartbeat=None, reconnect=False
+    ):
+        backoff = 5
+        while True:
+            connected_at = None
+            try:
+                await self.authenticate()
+                connected_at = time.monotonic()
+                if reconnect:
+                    logger.info("Connected to TSM live update stream.")
+                async with aclosing(
+                    self._iter_session(debounce, heartbeat)
+                ) as session_stream:
+                    async for batch in session_stream:
+                        yield batch
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not reconnect:
+                    raise
+                logger.error("TSM live sync error: {}", exc)
 
-    async def addons(self) -> dict[str, dict]:
-        async with aclosing(self.iter_batches(stop_on_addons=True)) as stream:
-            async for _, _, addon_list in stream:
-                release = [
-                    a for a in addon_list if a.get("channel") == "release"
-                ] or addon_list
-                return {a["addon"]: a for a in release}
-        return {}
+            if (
+                connected_at is not None
+                and time.monotonic() - connected_at >= 60
+            ):
+                backoff = 5
+            logger.info("Reconnecting in {} seconds...", backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+    async def addons(self, timeout: float = 15.0) -> dict[str, dict]:
+        await self.authenticate()
+        addon_list: list[dict] = []
+        async with self._open_socket(("addon",)) as queue:
+            while True:
+                event, payload = await asyncio.wait_for(
+                    queue.get(), timeout=timeout
+                )
+                if event == "disconnect":
+                    raise APIError("Disconnected by TSM socket server")
+                if not payload:
+                    continue
+                data = payload.get("data", [])
+                if payload.get("isComplete", True):
+                    addon_list = list(data)
+                    break
+                addon_list.extend(data)
+        release = [
+            a for a in addon_list if a.get("channel") == "release"
+        ] or addon_list
+        return {a["addon"]: a for a in release}
 
 
 async def apply_updates(
-    client: TsmClient, updates: list[PricingUpdate], app_info: dict
+    client: TsmClient,
+    addon_dir: Path,
+    updates: list[PricingUpdate],
+    app_info: dict,
 ) -> set[tuple[str, str]]:
-    appdata = AppDataFile.load()
+    appdata = AppDataFile.load(addon_dir)
     stale = [
         u
         for u in updates
@@ -495,11 +520,11 @@ def get_tsm_config() -> dict:
 
 async def update_config_creds():
     path = get_tsm_config_path()
-    async with TsmClient() as client:
-        email = input("TSM email: ")
-        password = getpass("TSM password: ")
+    email = input("TSM email: ")
+    password = getpass("TSM password: ")
+    async with TsmClient(email, password) as client:
         try:
-            await client.login(email, password)
+            await client.login()
         except APIError as e:
             print(FAILURE_SYMBOL, str(e))
             sys.exit(1)
@@ -509,55 +534,37 @@ async def update_config_creds():
 
 async def update_tsm_appdata_once():
     config = get_tsm_config()
-    async with TsmClient() as client:
-        await client.login(config["tsm_email"], config["tsm_password"])
+    addon_dir = Path(instawow.ctx.config.config().addon_dir)
+    async with TsmClient(
+        config["tsm_email"], config["tsm_password"]
+    ) as client:
         async with aclosing(client.iter_batches()) as stream:
-            async for updates, app_info, _ in stream:
-                updated = await apply_updates(client, updates, app_info)
+            async for updates, app_info in stream:
+                updated = await apply_updates(
+                    client, addon_dir, updates, app_info
+                )
                 print(format_updates(updates, updated))
                 break
 
 
 async def update_tsm_appdata_loop(heartbeat=900):
     config = get_tsm_config()
-    backoff = 5
-    async with TsmClient() as client:
-        while True:
-            connected_at = None
-            try:
-                await client.authenticate(
-                    config["tsm_email"], config["tsm_password"]
+    addon_dir = Path(instawow.ctx.config.config().addon_dir)
+    async with TsmClient(
+        config["tsm_email"], config["tsm_password"]
+    ) as client:
+        async with aclosing(
+            client.iter_batches(heartbeat=heartbeat, reconnect=True)
+        ) as stream:
+            async for updates, app_info in stream:
+                updated = await apply_updates(
+                    client, addon_dir, updates, app_info
                 )
-                connected_at = time.monotonic()
-                logger.info("Connected to TSM live update stream.")
-                async with aclosing(
-                    client.iter_batches(heartbeat=heartbeat)
-                ) as stream:
-                    async for updates, app_info, _ in stream:
-                        updated = await apply_updates(
-                            client, updates, app_info
-                        )
-                        if updates:
-                            summary = format_updates(updates, updated)
-                            logger.info(
-                                "Synced:\n{}",
-                                textwrap.indent(summary, "  "),
-                            )
-                        else:
-                            logger.debug("Refreshed APP_INFO heartbeat.")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error("TSM live sync error: {}", exc)
-
-            if (
-                connected_at is not None
-                and time.monotonic() - connected_at >= 60
-            ):
-                backoff = 5
-            logger.info("Reconnecting in {} seconds...", backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+                if updates:
+                    summary = format_updates(updates, updated)
+                    logger.info("Synced:\n{}", textwrap.indent(summary, "  "))
+                else:
+                    logger.debug("Refreshed APP_INFO heartbeat.")
 
 
 class TSMResolver(BaseResolver):
@@ -569,17 +576,13 @@ class TSMResolver(BaseResolver):
         addon_toc_key=None,
     )
 
-    @functools.cached_property
-    def tsm_config(self):
-        return get_tsm_config()
-
     @override
     async def resolve_one(self, defn: Defn, metadata: None) -> PkgCandidate:
         del metadata
-        async with TsmClient() as client:
-            await client.login(
-                self.tsm_config["tsm_email"], self.tsm_config["tsm_password"]
-            )
+        config = get_tsm_config()
+        async with TsmClient(
+            config["tsm_email"], config["tsm_password"]
+        ) as client:
             addons = {k.lower(): v for k, v in (await client.addons()).items()}
         if defn.alias not in addons:
             raise PkgNonexistent
