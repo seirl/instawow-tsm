@@ -6,9 +6,11 @@ import hashlib
 import hmac
 import html
 import json
+import os
 import re
 import secrets
 import sys
+import tempfile
 import textwrap
 import time
 import urllib.parse
@@ -80,6 +82,26 @@ class PricingUpdate:
     label: str
     last_modified: int
     url: str
+
+
+def _atomic_write(path: Path, content: str):
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
 def _lua_str(value) -> str:
@@ -205,7 +227,7 @@ class AppDataFile:
                 f'select(2, ...).LoadData("{t}","{k}",[[return {data}]])'
                 f" --<{t},{k},{ts}>\r\n"
             )
-        self.path.write_text("".join(lines))
+        _atomic_write(self.path, "".join(lines))
 
 
 class TsmClient:
