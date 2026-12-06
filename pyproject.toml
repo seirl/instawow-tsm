@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "instawow_tsm"
+version = "0.1.0"
+description = "Instawow plugin for TradeSkillMaster"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "instawow",
+    "loguru",
+    "click",
+    "aiohttp",
+    "python-socketio",
+]
+
+[project.entry-points."instawow.plugins"]
+instawow_tsm = "instawow_tsm"
+
+[tool.setuptools]
+py-modules = ["instawow_tsm"]
