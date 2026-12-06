@@ -206,12 +206,19 @@ class AppDataFile:
         self.entries: dict[tuple[str, str], tuple[str, int]] = {}
         self.preserved_lines: list[str] = []
 
+    @staticmethod
+    def is_installed(addon_dir: Path) -> bool:
+        apphelper_dir = addon_dir / "TradeSkillMaster_AppHelper"
+        return (apphelper_dir / "AppData.lua").exists() or (
+            apphelper_dir / "TradeSkillMaster_AppHelper.lua"
+        ).exists()
+
     @classmethod
     def load(cls, addon_dir: Path):
         apphelper_dir = addon_dir / "TradeSkillMaster_AppHelper"
         path = apphelper_dir / "AppData.lua"
         if not path.exists():
-            if not (apphelper_dir / "TradeSkillMaster_AppHelper.lua").exists():
+            if not cls.is_installed(addon_dir):
                 raise RuntimeError("TSM AppHelper not found")
             path.write_text("")
 
@@ -630,54 +637,69 @@ async def update_config_creds():
     path.write_text(json.dumps({"tsm_email": email, "tsm_password": password}))
 
 
-def _get_profile_target() -> tuple[Path, frozenset[str] | None]:
-    profile = instawow.ctx.config.config()
-    game_types = FLAVOUR_TO_TSM_GAME_TYPES.get(profile.product["flavour"])
-    return Path(profile.addon_dir), game_types
+def _get_profiles(
+    all_profiles: bool = False,
+) -> list[instawow.config.ProfileConfig]:
+    if not all_profiles:
+        return [instawow.ctx.config.config()]
+    global_config = instawow.config.GlobalConfig.read()
+    profiles = []
+    for name in sorted(
+        instawow.config.ProfileConfig.iter_profiles(global_config)
+    ):
+        profile = instawow.config.ProfileConfig.read(global_config, name)
+        if AppDataFile.is_installed(Path(profile.addon_dir)):
+            profiles.append(profile)
+    if not profiles:
+        raise RuntimeError("TSM AppHelper not found in any profile")
+    return profiles
 
 
-async def update_tsm_appdata_once():
+async def sync_appdata(all_profiles: bool = False, watch: bool = False):
     config = get_tsm_config()
-    addon_dir, game_types = _get_profile_target()
-    async with TsmClient(
-        config["tsm_email"], config["tsm_password"]
-    ) as client:
-        async with aclosing(client.iter_batches()) as stream:
-            async for updates, app_info, active_keys in stream:
-                filtered, updated = await apply_updates(
-                    client,
-                    addon_dir,
-                    updates,
-                    app_info,
-                    active_keys,
-                    game_types,
-                )
-                print(format_updates(filtered, updated))
-                break
-
-
-async def update_tsm_appdata_loop():
-    config = get_tsm_config()
-    addon_dir, game_types = _get_profile_target()
+    profiles = _get_profiles(all_profiles)
+    heartbeat = APP_INFO_HEARTBEAT if watch else None
     async with TsmClient(
         config["tsm_email"], config["tsm_password"]
     ) as client:
         async with aclosing(
-            client.iter_batches(heartbeat=APP_INFO_HEARTBEAT, reconnect=True)
+            client.iter_batches(heartbeat=heartbeat, reconnect=watch)
         ) as stream:
             async for updates, app_info, active_keys in stream:
-                filtered, updated = await apply_updates(
-                    client,
-                    addon_dir,
-                    updates,
-                    app_info,
-                    active_keys,
-                    game_types,
-                )
-                if filtered:
+                synced_any = False
+                for profile in profiles:
+                    game_types = FLAVOUR_TO_TSM_GAME_TYPES.get(
+                        profile.product["flavour"]
+                    )
+                    filtered, updated = await apply_updates(
+                        client,
+                        Path(profile.addon_dir),
+                        updates,
+                        app_info,
+                        active_keys,
+                        game_types,
+                    )
+                    if not filtered:
+                        continue
+                    synced_any = True
                     summary = format_updates(filtered, updated)
-                    logger.info("Synced:\n{}", textwrap.indent(summary, "  "))
-                else:
+                    if watch:
+                        prefix = (
+                            f"Synced [{profile.profile}]"
+                            if all_profiles
+                            else "Synced"
+                        )
+                        logger.info(
+                            "{}:\n{}", prefix, textwrap.indent(summary, "  ")
+                        )
+                    elif all_profiles:
+                        print(click.style(f"[{profile.profile}]", bold=True))
+                        print(textwrap.indent(summary, "  "))
+                    else:
+                        print(summary)
+                if not watch:
+                    break
+                if not synced_any:
                     logger.debug("Refreshed APP_INFO heartbeat.")
 
 
@@ -725,13 +747,23 @@ def configure():
 
 
 @tsm.command()
-def update():
-    asyncio.run(update_tsm_appdata_once())
+@click.option(
+    "--all-profiles",
+    is_flag=True,
+    help="Sync all configured instawow profiles",
+)
+def update(all_profiles):
+    asyncio.run(sync_appdata(all_profiles=all_profiles, watch=False))
 
 
 @tsm.command()
-def run():
-    asyncio.run(update_tsm_appdata_loop())
+@click.option(
+    "--all-profiles",
+    is_flag=True,
+    help="Sync all configured instawow profiles",
+)
+def run(all_profiles):
+    asyncio.run(sync_appdata(all_profiles=all_profiles, watch=True))
 
 
 @instawow.plugins.hook
